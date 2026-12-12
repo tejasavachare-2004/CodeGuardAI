@@ -2,10 +2,9 @@
 fastapi
 uvicorn[standard]
 langgraph
-langchain
+langchain-core
 langchain-ollama
-python-dotenv
-pydantic-settings
+pydantic
 ruff
-langgraph
 pytest
+httpx

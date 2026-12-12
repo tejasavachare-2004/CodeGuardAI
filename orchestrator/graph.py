@@ -14,7 +14,7 @@ import hashlib
 import json
 from enum import Enum
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Iterable, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -39,6 +39,7 @@ class ReviewState(TypedDict, total=False):
     file_path: str            # absolute path of the file being reviewed
     filename: str             # path relative to repo_root, with forward slashes
     code: str                 # source code of the file
+    changed_lines: Optional[Iterable[int]]
     code_report: dict         # Code Reviewer report (model_dump)
     security_report: dict     # Security Agent report (model_dump)
     style_findings: list      # Style Agent findings (list of dicts)
@@ -235,7 +236,11 @@ def build_review_graph(
     # ----- Step B: one node per agent. Each returns ONLY the fields it changes. -----
     def run_code_reviewer(state: ReviewState) -> dict:
         try:
-            report = code_reviewer.review(state["code"], filename=state["filename"])
+            report = code_reviewer.review(
+                state["code"],
+                filename=state["filename"],
+                changed_lines=state.get("changed_lines"),
+            )
             result = {"code_report": _to_dict(report)}
             if getattr(report, "llm_context_complete", None) is False:
                 result["errors"] = _partial_context_error(state, "code_reviewer")
@@ -245,7 +250,11 @@ def build_review_graph(
 
     def run_security_agent(state: ReviewState) -> dict:
         try:
-            report = security_agent.review(state["code"], filename=state["filename"])
+            report = security_agent.review(
+                state["code"],
+                filename=state["filename"],
+                changed_lines=state.get("changed_lines"),
+            )
             result = {"security_report": _to_dict(report)}
             if getattr(report, "llm_context_complete", None) is False:
                 result["errors"] = _partial_context_error(state, "security_agent")
@@ -262,6 +271,15 @@ def build_review_graph(
                     f"StyleAgent.analyze() must return a list, got {type(findings).__name__}"
                 )
 
+            changed_lines = state.get("changed_lines")
+            if changed_lines is not None:
+                allowed_lines = set(changed_lines)
+                findings = [
+                    finding for finding in findings
+                    if not isinstance(finding, dict)
+                    or finding.get("line") in allowed_lines
+                ]
+
             return {
                 "style_findings": findings,
                 "style_duration_seconds": style_agent.duration_seconds,
@@ -275,6 +293,7 @@ def build_review_graph(
             report = architecture_agent.review(
                 file_path=state["file_path"],
                 code=state["code"],
+                changed_lines=state.get("changed_lines"),
             )
             result = {"architecture_report": _to_dict(report)}
             if getattr(report, "llm_context_complete", None) is False:
@@ -373,6 +392,8 @@ def run_review(
     model: str = "qwen2.5-coder:3b",
     base_url: str = "http://localhost:11434",
     use_llm: bool = False,
+    changed_lines: Optional[Iterable[int]] = None,
+    source_code: Optional[str] = None,
 ) -> ReviewState:
     """Validate inputs, read the file, run the graph and return the final state."""
     root = Path(repo_root).resolve()
@@ -397,7 +418,14 @@ def run_review(
         "repo_root": str(root),
         "file_path": str(target),
         "filename": relative.as_posix(),   # forward slashes, also on Windows
-        "code": target.read_text(encoding="utf-8"),
+        "code": (
+            target.read_text(encoding="utf-8")
+            if source_code is None
+            else source_code
+        ),
+        "changed_lines": (
+            None if changed_lines is None else frozenset(changed_lines)
+        ),
         "errors": {},
     }
 

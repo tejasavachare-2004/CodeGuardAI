@@ -89,6 +89,97 @@ def test_small_file_still_sends_complete_context():
     assert chain.inputs["numbered_code"] == "   1| def add(a, b):\n   2|     return a + b"
     assert report.llm_context_complete is True
 
+def test_code_reviewer_only_returns_findings_on_changed_lines():
+    code = (
+        "eval(input())\n"
+        "value = 1\n"
+        "eval(input())\n"
+    )
+
+    reviewer = CodeReviewer()
+    reviewer._chain = CapturingChain(LLMReview())
+
+    report = reviewer.review(code, changed_lines={3})
+
+    assert report.findings
+    assert all(finding.line == 3 for finding in report.findings)
+
+
+def test_code_reviewer_without_changed_lines_reviews_entire_file():
+    code = "eval(input())\nvalue = 1\neval(input())\n"
+    reviewer = CodeReviewer()
+    reviewer._chain = CapturingChain(LLMReview())
+
+    report = reviewer.review(code)
+
+    assert {finding.line for finding in report.findings} == {1, 3}
+
+
+def test_run_review_passes_changed_lines_to_agents_and_filters_style(
+    tmp_path: Path, monkeypatch
+):
+    observed = {}
+
+    def report_with_changed_lines(changed_lines):
+        lines = (1, 2)
+        if changed_lines is not None:
+            lines = tuple(line for line in lines if line in changed_lines)
+        return {"findings": [{"line": line, "title": f"issue {line}"} for line in lines]}
+
+    class FakeCodeReviewer:
+        def __init__(self, **_kwargs):
+            pass
+
+        def review(self, _code, *, filename, changed_lines=None):
+            observed["code_reviewer"] = changed_lines
+            return report_with_changed_lines(changed_lines)
+
+    class FakeSecurityAgent:
+        def __init__(self, **_kwargs):
+            pass
+
+        def review(self, _code, *, filename, changed_lines=None):
+            observed["security_agent"] = changed_lines
+            return report_with_changed_lines(changed_lines)
+
+    class FakeStyleAgent:
+        duration_seconds = 0.0
+
+        def analyze(self, _path):
+            return [
+                {"line": 1, "title": "style issue 1"},
+                {"line": 2, "title": "style issue 2"},
+            ]
+
+    class FakeArchitectureAgent:
+        def __init__(self, **_kwargs):
+            pass
+
+        def review(self, *, file_path, code, changed_lines=None):
+            observed["architecture_agent"] = changed_lines
+            return report_with_changed_lines(changed_lines)
+
+    monkeypatch.setattr(review_graph, "CodeReviewer", FakeCodeReviewer)
+    monkeypatch.setattr(review_graph, "SecurityAgent", FakeSecurityAgent)
+    monkeypatch.setattr(review_graph, "StyleAgent", FakeStyleAgent)
+    monkeypatch.setattr(review_graph, "ArchitectureAgent", FakeArchitectureAgent)
+    (tmp_path / "sample.py").write_text("value = 1\nvalue = 2\n", encoding="utf-8")
+
+    result = review_graph.run_review(
+        str(tmp_path),
+        "sample.py",
+        changed_lines=iter([2]),
+        use_llm=False,
+    )
+
+    assert observed == {
+        "code_reviewer": frozenset({2}),
+        "security_agent": frozenset({2}),
+        "architecture_agent": frozenset({2}),
+    }
+    assert result["style_findings"] == [{"line": 2, "title": "style issue 2"}]
+    assert {finding["line"] for finding in result["all_findings"]} == {2}
+
 
 def test_large_file_static_scans_keep_original_line_numbers(tmp_path: Path):
     security_code = "\n".join(f"value_{i} = {i}" for i in range(6_000))

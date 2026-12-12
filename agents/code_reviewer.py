@@ -32,7 +32,7 @@ import sys
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
@@ -285,7 +285,12 @@ class CodeReviewer:
         self._chain = prompt | llm.with_structured_output(LLMReview)
 
     # ---- public API ------------------------------------------------------- #
-    def review(self, code: str, filename: str = "input.py") -> ReviewReport:
+    def review(
+        self,
+        code: str,
+        filename: str = "input.py",
+        changed_lines: Optional[Iterable[int]] = None,
+    ) -> ReviewReport:
         """Review Python source code and return a structured report."""
         if not code.strip():
             raise ValueError("No code provided.")
@@ -296,13 +301,23 @@ class CodeReviewer:
         llm_findings: List[Finding] = []
         discarded = 0
         llm_context_complete: Optional[bool] = None
+
         if syntax_valid:  # no point asking the LLM to reason about unparseable code
             raw, llm_context_complete = self._ask_llm(code, filename)
             llm_findings, discarded = self._validate(raw, code, filename)
 
         findings = self._merge(static_findings, llm_findings)
+
+        if changed_lines is not None:
+            allowed_lines = set(changed_lines)
+            findings = [
+                finding for finding in findings
+                if finding.line in allowed_lines
+            ]
+
         return self._build_report(
-            findings, filename, syntax_valid, discarded, time.perf_counter() - started,
+            findings, filename, syntax_valid, discarded,
+            time.perf_counter() - started,
             llm_context_complete,
         )
 
