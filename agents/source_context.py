@@ -52,7 +52,11 @@ def _node_priority(node: ast.stmt) -> int:
 
 
 def build_numbered_source_context(
-    code: str, max_chars: int, agent_name: str
+    code: str,
+    max_chars: int,
+    agent_name: str,
+    language: str = "python",
+    filename: str = "input",
 ) -> NumberedSourceContext:
     """Return original-line-numbered source, selecting whole AST statements if needed."""
     lines = code.splitlines()
@@ -61,6 +65,36 @@ def build_numbered_source_context(
     )
     if len(full_context) <= max_chars:
         return NumberedSourceContext(full_context, complete=True)
+
+    if language.lower() != "python":
+        marker = f"... [{filename} truncated; original lines omitted] ..."
+        if len(full_context) <= max_chars:
+            return NumberedSourceContext(full_context, complete=True)
+        budget = max_chars - len(marker)
+        if budget <= 0:
+            raise ValueError(
+                f"{agent_name} cannot safely create bounded {language} source context."
+            )
+        head_limit = budget * 2 // 3
+        head: list[str] = []
+        head_chars = 0
+        for number, line in enumerate(lines, 1):
+            rendered = _numbered_line(number, line)
+            if head_chars + len(rendered) > head_limit:
+                break
+            head.append(rendered)
+            head_chars += len(rendered)
+        tail_budget = budget - head_chars
+        tail: list[str] = []
+        tail_chars = 0
+        for number in range(len(lines), len(head) + 1, -1):
+            rendered = _numbered_line(number, lines[number - 1])
+            if tail_chars + len(rendered) > tail_budget:
+                break
+            tail.insert(0, rendered)
+            tail_chars += len(rendered)
+        context = "\n".join(head + [marker] + tail)
+        return NumberedSourceContext(context, complete=False)
 
     try:
         tree = ast.parse(code)

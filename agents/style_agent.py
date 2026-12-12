@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from core.language_detection import detect_language
 
 
 class StyleAgent:
@@ -21,6 +22,10 @@ class StyleAgent:
 
         if not file_path.exists():
             raise FileNotFoundError(f"File not found: {file_path}")
+        detected = detect_language(file_path)
+        if detected is None or detected.language != "python":
+            self.duration_seconds = round(time.perf_counter() - start_time, 4)
+            return []
 
         command = [
             sys.executable,

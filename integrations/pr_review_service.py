@@ -17,6 +17,7 @@ from orchestrator.graph import (
     run_review,
 )
 from orchestrator.ranker import rank_findings
+from core.language_detection import detect_language, is_binary_file
 
 
 def _is_deleted(status) -> bool:
@@ -381,13 +382,19 @@ class PRReviewService:
         head_owner = (head_repository.get("owner") or {}).get("login", owner)
         head_repo = head_repository.get("name", repo)
         python_files = []
+        supported_files = []
+        unsupported_files = []
 
         for file in changed_files:
 
             filename = file.get("filename", "")
 
-            # Only review Python files for now.
-            if not filename.endswith(".py"):
+            detected = detect_language(filename)
+            if detected is None:
+                unsupported_files.append({
+                    "filename": filename,
+                    "reason": "unsupported_extension",
+                })
                 continue
 
             patch = file.get("patch", "")
@@ -395,8 +402,10 @@ class PRReviewService:
             changed_lines = extract_changed_lines(patch)
             changed_ranges = get_changed_ranges(patch)
 
-            python_file = {
+            review_file = {
                 "filename": filename,
+                "language": detected.display_name,
+                "language_key": detected.language,
                 "status": file.get("status"),
                 "additions": file.get("additions", 0),
                 "deletions": file.get("deletions", 0),
@@ -409,14 +418,25 @@ class PRReviewService:
 
             status = file.get("status")
             if not _is_deleted(status):
-                python_file["code"] = self.github_client.get_file_content(
-                    head_owner,
-                    head_repo,
-                    filename,
-                    head_sha,
+                code = self.github_client.get_file_content(
+                    head_owner, head_repo, filename, head_sha
                 )
+                if not isinstance(code, str):
+                    unsupported_files.append({
+                        "filename": filename,
+                        "reason": "binary_or_non_text",
+                    })
+                    continue
+                if "\x00" in code:
+                    unsupported_files.append({
+                        "filename": filename,
+                        "reason": "binary_file",
+                    })
+                    continue
+                review_file["code"] = code
 
-            python_files.append(python_file)
+            supported_files.append(review_file)
+            python_files.append(review_file)
 
         return {
             "pr_number": pr_number,
@@ -433,6 +453,8 @@ class PRReviewService:
             },
             "total_changed_files": len(changed_files),
             "python_files": python_files,
+            "supported_files": supported_files,
+            "unsupported_files": unsupported_files,
         }
 
     def review_pull_request(
@@ -444,7 +466,7 @@ class PRReviewService:
         use_llm: bool = False,
         expected_head_sha: str | None = None,
     ) -> dict:
-        """Review changed Python files against a temporary snapshot of the PR head."""
+        """Review changed supported-language files against a temporary PR snapshot."""
         prepared = self.prepare_pull_request(owner, repo, pr_number)
         if expected_head_sha and prepared["head_sha"] != expected_head_sha:
             raise ValueError(
@@ -486,6 +508,8 @@ class PRReviewService:
                             f"File is missing from the PR snapshot at "
                             f"{prepared['head_sha']}: {filename}"
                         )
+                    if is_binary_file(target):
+                        raise ValueError(f"Binary files cannot be reviewed: {filename}")
 
                     source_code = file["code"]
                     snapshot_code = target.read_text(encoding="utf-8")

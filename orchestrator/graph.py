@@ -22,6 +22,9 @@ from agents.architecture_agent import ArchitectureAgent
 from agents.code_reviewer import CodeReviewer
 from agents.security_agent import SecurityAgent
 from agents.style_agent import StyleAgent
+from analyzers.registry import get_analyzer
+from core.language_detection import detect_language, is_binary_file
+from core.language_detection import iter_source_files
 from orchestrator.deduplicator import deduplicate_findings
 from orchestrator.ranker import rank_findings
 from orchestrator.report_generator import generate_markdown_report
@@ -45,6 +48,10 @@ class ReviewState(TypedDict, total=False):
     style_findings: list      # Style Agent findings (list of dicts)
     style_duration_seconds: float  # Style Agent execution time
     architecture_report: dict # Architecture Agent report (model_dump)
+    language: str
+    language_key: str
+    language_findings: list
+    language_limitations: list
     all_findings: list        # every finding from every agent
     errors: dict              # agent name -> error message
     summary: dict             # counts produced by combine_findings
@@ -223,6 +230,22 @@ def build_review_graph(
     """Create the agents, wire up the StateGraph and return the compiled graph."""
     repo_root = str(Path(repo_root).resolve())
 
+    def build_cross_file_context() -> str:
+        root = Path(repo_root)
+        entries: list[str] = []
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(root).as_posix()
+            if any(part in {"node_modules", ".git", ".venv", "venv", "dist", "build"} for part in relative.split("/")):
+                continue
+            detected = detect_language(path)
+            if detected is not None:
+                entries.append(f"- `{relative}` ({detected.display_name})")
+            if len(entries) >= 40:
+                break
+        return "\n".join(entries) if entries else "(no supported repository files discovered)"
+
     # Agents are created once and reused by the nodes below.
     # Code Reviewer has no use_llm switch: it always uses its LLM.
     code_reviewer = CodeReviewer(model=model)
@@ -231,6 +254,9 @@ def build_review_graph(
     architecture_agent = ArchitectureAgent(
         repo_root=repo_root, model=model, use_llm=use_llm
     )
+    cross_file_context = build_cross_file_context()
+    code_reviewer.cross_file_context = cross_file_context
+    security_agent.cross_file_context = cross_file_context
 
     # ----- Step B: one node per agent. Each returns ONLY the fields it changes. -----
     def run_code_reviewer(state: ReviewState) -> dict:
@@ -263,6 +289,11 @@ def build_review_graph(
 
     def run_style_agent(state: ReviewState) -> dict:
         try:
+            if state.get("language") != "Python":
+                return {
+                    "style_findings": [],
+                    "style_duration_seconds": 0.0,
+                }
             findings = style_agent.analyze(state["file_path"])
 
             if not isinstance(findings, list):
@@ -300,6 +331,40 @@ def build_review_graph(
             return result
         except Exception as exc:  # noqa: BLE001 - isolate agent failures
             return {"errors": _add_error(state, "architecture_agent", exc)}
+
+    def run_language_analyzer(state: ReviewState) -> dict:
+        language_key = str(state.get("language_key", "")).lower()
+        analyzer = get_analyzer(language_key)
+        if analyzer is None:
+            return {
+                "language_findings": [],
+                "language_limitations": [
+                    f"No analyzer is registered for {state.get('language', 'the detected language')}."
+                ],
+            }
+        try:
+            result = analyzer.analyze(state["code"], state["filename"])
+            findings = result.findings
+            changed_lines = state.get("changed_lines")
+            if changed_lines is not None:
+                allowed = set(changed_lines)
+                findings = [
+                    finding for finding in findings
+                    if isinstance(finding, dict)
+                    and finding.get("line") in allowed
+                ]
+            return {
+                "language_findings": findings,
+                "language_limitations": result.limitations,
+            }
+        except Exception as exc:  # noqa: BLE001 - report analyzer failure explicitly
+            return {
+                "language_findings": [],
+                "language_limitations": [
+                    f"{type(exc).__name__}: static {state.get('language', 'language')} "
+                    f"analysis failed: {exc}"
+                ],
+            }
 
     # ----- Step C: combine everything -----
     def combine_findings(state: ReviewState) -> dict:
@@ -340,6 +405,21 @@ def build_review_graph(
             "architecture_agent", state.get("architecture_report"), warnings
         )
 
+        language_findings = state.get("language_findings", [])
+        if isinstance(language_findings, list):
+            for index, item in enumerate(language_findings):
+                if not isinstance(item, dict):
+                    warnings.append(
+                        f"language_analyzer: finding {index} is not an object."
+                    )
+                    continue
+                all_findings.append(_normalize_finding("language_analyzer", item))
+        else:
+            warnings.append("language_analyzer: findings value is not a list.")
+
+        for limitation in state.get("language_limitations", []):
+            warnings.append(f"language_analyzer: {limitation}")
+
         # Remove duplicate findings after normalization.
         all_findings = deduplicate_findings(all_findings)
         all_findings = rank_findings(all_findings)
@@ -370,13 +450,15 @@ def build_review_graph(
     graph.add_node("security_agent", run_security_agent)
     graph.add_node("style_agent", run_style_agent)
     graph.add_node("architecture_agent", run_architecture_agent)
+    graph.add_node("language_analyzer", run_language_analyzer)
     graph.add_node("combine_findings", combine_findings)
 
     graph.add_edge(START, "code_reviewer")
     graph.add_edge("code_reviewer", "security_agent")
     graph.add_edge("security_agent", "style_agent")
     graph.add_edge("style_agent", "architecture_agent")
-    graph.add_edge("architecture_agent", "combine_findings")
+    graph.add_edge("architecture_agent", "language_analyzer")
+    graph.add_edge("language_analyzer", "combine_findings")
     graph.add_edge("combine_findings", END)
 
     return graph.compile()
@@ -405,8 +487,11 @@ def run_review(
 
     if not target.is_file():
         raise FileNotFoundError(f"File not found: {target}")
-    if target.suffix != ".py":
-        raise ValueError(f"Only .py files are supported: {target}")
+    detected = detect_language(target)
+    if detected is None:
+        raise ValueError(f"Unsupported file type: {target}")
+    if is_binary_file(target):
+        raise ValueError(f"Binary files cannot be reviewed: {target}")
     try:
         relative = target.relative_to(root)
     except ValueError:
@@ -421,6 +506,8 @@ def run_review(
             if source_code is None
             else source_code
         ),
+        "language": detected.display_name,
+        "language_key": detected.language,
         "changed_lines": (
             None if changed_lines is None else frozenset(changed_lines)
         ),
@@ -436,40 +523,19 @@ def run_repository_review(
     model: Optional[str] = None,
     use_llm: bool = False,
 ) -> dict:
-    """Review every Python file in a repository."""
+    """Review supported source files in a repository."""
 
     root = Path(repo_root).resolve()
 
     if not root.is_dir():
         raise FileNotFoundError(f"Repository root not found: {root}")
 
-    ignored_directories = {
-        ".git",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".pytest_cache",
-        "node_modules",
-        "dist",
-        "build",
-    }
+    source_files, unsupported_files, skipped_files = iter_source_files(root)
 
-    python_files = []
-    for path in sorted(root.rglob("*.py")):
-        relative_parts = path.relative_to(root).parts
-        if any(part in ignored_directories for part in relative_parts):
-            continue
-        try:
-            with path.open(encoding="utf-8", errors="ignore") as source_file:
-                if not any(line.strip() for line in source_file):
-                    continue
-        except OSError:
-            # Keep unreadable files in the result so their failure is reported per file.
-            pass
-        python_files.append(path)
-
-    if not python_files:
-        raise FileNotFoundError("No non-empty Python files found in repository.")
+    if not source_files:
+        raise FileNotFoundError(
+            "No non-empty supported source files found in repository."
+        )
 
     repository_findings = []
     file_results = {}
@@ -477,7 +543,7 @@ def run_repository_review(
     total_partial_agents = 0
     total_failed_agents = 0
 
-    for file_path in python_files:
+    for file_path, detected in source_files:
         relative_path = file_path.relative_to(root).as_posix()
 
         print(f"\nReviewing: {relative_path}")
@@ -530,7 +596,16 @@ def run_repository_review(
 
     return {
         "repo_root": str(root),
-        "total_files": len(python_files),
+        "total_files": len(source_files),
+        "supported_files": [path.relative_to(root).as_posix() for path, _ in source_files],
+        "unsupported_files": unsupported_files,
+        "skipped_files": skipped_files,
+        "languages": {
+            language.display_name: sum(
+                1 for _, detected in source_files if detected.language == language.language
+            )
+            for language in dict.fromkeys(detected for _, detected in source_files)
+        },
         "reviewed_files": sum(
             1 for result in file_results.values() if "error" not in result
         ),
@@ -545,7 +620,7 @@ def run_repository_review(
             "successful_agents": total_successful_agents,
             "partial_agents": total_partial_agents,
             "failed_agents": total_failed_agents,
-            "agent_runs": len(python_files) * len(AGENT_NAMES),
+            "agent_runs": len(source_files) * len(AGENT_NAMES),
         },
         "partial_files": partial_files,
     }

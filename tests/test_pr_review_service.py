@@ -119,7 +119,7 @@ def test_prepare_pull_request():
 
     assert result["total_changed_files"] == 2
 
-    # Only Python files should be included.
+    # Unsupported and deleted files should not be reviewed.
     assert len(result["python_files"]) == 1
 
     python_file = result["python_files"][0]

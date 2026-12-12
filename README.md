@@ -2,9 +2,9 @@
 
 **AI-Powered Multi-Agent Code Review System with GitHub Pull Request Integration**
 
-CodeGuard AI is an intelligent Python code review system that combines static analysis, AST-based inspection, and Large Language Models (LLMs) to identify bugs, security vulnerabilities, code quality issues, and architectural problems.
+CodeGuard AI is a multi-language code review system that combines deterministic static analysis, language-aware prompting, and Google Gemini to identify bugs, security vulnerabilities, code quality issues, and architectural problems.
 
-It uses **LangGraph** to orchestrate multiple specialized review agents and integrates with GitHub Pull Requests to automatically analyze changed Python files and publish review comments.
+It uses **LangGraph** to orchestrate multiple specialized review agents and integrates with GitHub Pull Requests to automatically analyze changed supported-language files and publish review comments.
 
 ---
 
@@ -78,7 +78,33 @@ The integration supports:
 - Webhook signature verification.
 - Duplicate webhook delivery protection.
 
-Currently, PR review is limited to Python files.
+PR review supports the languages and analyzer methods listed below.
+
+---
+
+## Supported Languages
+
+| Language | Analyzer | Method |
+|---|---|---|
+| Python | AST + Ruff | AST parsing and Python static findings; Ruff style checks |
+| JavaScript | Pattern + optional Node.js | Dangerous API patterns and `node --check` when Node.js is available |
+| TypeScript | Pattern + optional Node.js | TypeScript-aware Gemini review; Node syntax checking when available |
+| Java | Pattern analyzer | Runtime execution, JDBC, and deserialization pattern checks |
+| C | Pattern analyzer | Unsafe string, shell, and input pattern checks |
+| C++ | Pattern analyzer | Unsafe C/C++ shell and buffer pattern checks |
+| Go | Pattern + optional gofmt | Dangerous API patterns and `gofmt` availability |
+| PHP | Pattern + optional PHP CLI | Dangerous PHP patterns and `php -l` when PHP is available |
+| Ruby | Pattern analyzer | Dynamic execution, shell, and YAML deserialization patterns |
+| HTML | Pattern analyzer | Inline handlers, external scripts, and unsafe URLs |
+| CSS | Pattern analyzer | Unsafe CSS expression and URL patterns |
+| JSON | Python JSON parser | Syntax validation |
+| YAML | PyYAML | Safe YAML parsing and syntax validation |
+| SQL | Pattern analyzer | Destructive statements and embedded credential patterns |
+| Shell | Pattern + optional Bash | Dangerous shell patterns and `bash -n` when Bash is available |
+
+Unsupported extensions and binary/generated files are reported separately rather than treated as successfully analyzed source.
+
+External tools are optional enhancements. Missing tools are recorded in review warnings and do not make an analyzer falsely claim complete syntax or type analysis.
 
 ---
 
@@ -116,6 +142,12 @@ Currently, PR review is limited to Python files.
                 Repository Snapshot
                            |
                            v
+                  Language Detection
+                            |
+                            v
+                  Language Analyzers
+                            |
+                            v
                   LangGraph Pipeline
                            |
           +----------------+----------------+
@@ -166,6 +198,17 @@ CodeGuardAI/
 |   +-- style_agent.py
 |   +-- architecture_agent.py
 |   +-- source_context.py
+|   +-- __init__.py
+|
++-- analyzers/
+|   +-- base.py
+|   +-- registry.py
+|   +-- language_analyzers.py
+|   +-- __init__.py
+|
++-- core/
+|   +-- gemini_client.py
+|   +-- language_detection.py
 |   +-- __init__.py
 |
 +-- orchestrator/
@@ -267,7 +310,7 @@ Run:
 python run_repository.py
 ```
 
-The script reviews Python files in the current repository and generates:
+The script recursively discovers supported source files in the current repository and generates:
 
 ```text
 repository_review.json
@@ -389,7 +432,7 @@ When a supported webhook arrives:
 2. The PR metadata and head commit are identified.
 3. Duplicate review deliveries are checked.
 4. The PR review is queued.
-5. Changed Python files and source code are retrieved.
+5. Changed supported-language files and source code are retrieved.
 6. A repository snapshot at the PR head commit is downloaded.
 7. The existing four-agent pipeline reviews the changed files.
 8. Findings are consolidated and ranked.
@@ -427,7 +470,7 @@ The tests cover:
 - PR review comment publishing.
 - End-to-end webhook-to-review integration.
 
-For a live integration smoke test, configure the Gemini key, GitHub token, webhook secret, and public HTTPS URL first. Open or synchronize a test PR that changes a Python file, then check **Settings > Webhooks > Recent Deliveries** for a successful delivery and confirm that the resulting GitHub review contains inline comments only on changed lines, with other findings in the review body. This smoke test contacts GitHub and Gemini; it is separate from the mocked automated tests.
+For a live integration smoke test, configure the Gemini key, GitHub token, webhook secret, and public HTTPS URL first. Open or synchronize a test PR that changes a supported-language file, then check **Settings > Webhooks > Recent Deliveries** for a successful delivery and confirm that the resulting GitHub review contains inline comments only on changed lines, with other findings in the review body. This smoke test contacts GitHub and Gemini; it is separate from the mocked automated tests.
 
 ---
 
@@ -460,7 +503,7 @@ This repository does not include production process supervision, a durable job q
 
 ## Current Limitations
 
-- Only Python files are reviewed in PR integration.
+- Full compiler, framework, and type-system analysis depends on project-specific build context and external tools.
 - FastAPI `BackgroundTasks` runs in-process; it is not a durable queue and work can be lost if the process stops.
 - Webhook deduplication is stored in memory. It does not persist across restarts and is not shared across multiple worker processes or instances.
 - GitHub requires a publicly reachable HTTPS endpoint for webhook delivery.
