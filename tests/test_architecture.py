@@ -1,5 +1,5 @@
 """
-Tests for the Architecture Agent. No Ollama needed: the LLM is replaced by a fake.
+Tests for the Architecture Agent. No live Gemini calls: the LLM is replaced by a fake.
 
 Each test builds a tiny fake project in a temporary folder (pytest's `tmp_path`),
 then reviews one file and checks the result.

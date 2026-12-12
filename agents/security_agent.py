@@ -7,7 +7,7 @@ this agent adds:
   * CWE + OWASP Top 10 classification for every finding
   * Deterministic scanners (AST + regex) for SQLi, command injection, eval/exec,
     insecure deserialization, hardcoded secrets, disabled TLS verification, XSS sinks, ...
-  * An LLM pass (Qwen via Ollama) that traces untrusted input to dangerous sinks and
+  * A Gemini LLM pass that traces untrusted input to dangerous sinks and
     explains a concrete attack scenario
   * Grounding validation: LLM findings without real code evidence are discarded
   * Secret redaction: leaked credentials are never echoed back in reports
@@ -17,11 +17,11 @@ this agent adds:
 Place this file in the SAME folder as code_reviewer.py (it reuses its shared building blocks).
 
 Usage:
-    python security_agent.py app.py                  # static scanners + Qwen
+    python security_agent.py app.py                  # static scanners + Gemini
     python security_agent.py app.py --static-only    # no LLM needed (fast, deterministic)
     python security_agent.py app.py --json
     python security_agent.py app.py --changed-lines 10-30,45   # PR-style review
-    python security_agent.py app.py --model qwen2.5-coder:3b
+    python security_agent.py app.py --model gemini-3.8-flash
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ import ast
 import json
 import logging
 import math
+import os
 import re
 import sys
 import time
@@ -40,8 +41,8 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field, field_validator
+from core.gemini_client import get_gemini_client
 
 try:
     from .source_context import build_numbered_source_context
@@ -51,7 +52,6 @@ except ImportError:
 # Shared building blocks from the first agent (keeps all agents consistent).
 try:
     from .code_reviewer import (
-        DEFAULT_BASE_URL,
         DEFAULT_MODEL,
         LINE_TOLERANCE,
         MAX_CODE_CHARS,
@@ -65,7 +65,6 @@ try:
     )
 except ImportError:
     from code_reviewer import (
-        DEFAULT_BASE_URL,
         DEFAULT_MODEL,
         LINE_TOLERANCE,
         MAX_CODE_CHARS,
@@ -593,13 +592,14 @@ def compute_risk(findings: List[SecurityFinding]) -> Tuple[int, str]:
 class SecurityAgent:
     """Security review agent: static scanners + LLM + grounding validation."""
 
-    def __init__(self, model: str = DEFAULT_MODEL, base_url: str = DEFAULT_BASE_URL,
-             use_llm: bool = True, min_confidence: float = 0.5) -> None:
-        self.model = model if use_llm else None
+    def __init__(self, model: Optional[str] = None, use_llm: bool = True,
+                 min_confidence: float = 0.5) -> None:
+        self.model = (model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)) if use_llm else None
         self.min_confidence = min_confidence
         self._chain = None
         if use_llm:
-            llm = ChatOllama(model=model, base_url=base_url, temperature=0, num_ctx=8192)
+            llm = get_gemini_client(model)
+            self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
             prompt = ChatPromptTemplate.from_messages(
                 [("system", SYSTEM_PROMPT), ("human", USER_PROMPT)]
             )
@@ -658,8 +658,7 @@ class SecurityAgent:
                 logger.warning("LLM attempt %d/%d failed: %s", attempt, MAX_RETRIES, exc)
         raise ReviewError(
             f"LLM security review failed after {MAX_RETRIES} attempts: {last_error}. "
-            f"Is Ollama running and is '{self.model}' pulled? (ollama pull {self.model}) "
-            f"Tip: use --static-only to run without the LLM."
+            "Check your GEMINI_API_KEY, Gemini model access, and API quota."
         )
 
     # ---- grounding validation -------------------------------------------- #
@@ -779,8 +778,7 @@ def _print_report(report: SecurityReport) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="CodeGuard AI - Security Review Agent")
     parser.add_argument("path", help="Python file to review, or '-' for stdin")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model (default {DEFAULT_MODEL})")
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Ollama server URL")
+    parser.add_argument("--model", default=None, help=f"Gemini model (default {DEFAULT_MODEL})")
     parser.add_argument("--static-only", action="store_true", help="Skip the LLM; run scanners only")
     parser.add_argument("--changed-lines", help="Only report these lines, e.g. '10-30,45'")
     parser.add_argument("--json", action="store_true", help="Print the report as JSON")
@@ -801,8 +799,7 @@ def main() -> int:
 
     try:
         changed = _parse_line_spec(args.changed_lines) if args.changed_lines else None
-        agent = SecurityAgent(model=args.model, base_url=args.base_url,
-                              use_llm=not args.static_only)
+        agent = SecurityAgent(model=args.model, use_llm=not args.static_only)
         report = agent.review(code, filename, changed_lines=changed)
     except (ValueError, ReviewError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

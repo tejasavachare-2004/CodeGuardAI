@@ -3,7 +3,7 @@ code_reviewer.py - CodeGuard AI: Bug & Security Review Agent (v1)
 
 A hybrid reviewer that combines:
   1. Deterministic analysis  (Python `ast`): syntax errors + known-dangerous patterns
-  2. LLM analysis            (Qwen via Ollama + LangChain): context-aware bugs and vulnerabilities
+  2. LLM analysis            (Gemini + LangChain): context-aware bugs and vulnerabilities
   3. Grounding validation    : every LLM finding must be backed by real code evidence,
                                otherwise it is dropped as a probable hallucination.
 
@@ -11,13 +11,12 @@ Output is a strictly typed, structured report (Pydantic), ready to be consumed l
 by the LangGraph orchestrator and the GitHub comment publisher.
 
 Setup:
-    pip install langchain-ollama langchain-core pydantic
-    ollama pull qwen2.5-coder:7b        # or qwen2.5-coder:3b for low-VRAM GPUs
+    pip install langchain-google-genai langchain-core pydantic
+    Set GEMINI_API_KEY and optionally GEMINI_MODEL in your .env file.
 
 Usage:
     python code_reviewer.py path/to/file.py
     python code_reviewer.py path/to/file.py --json
-    python code_reviewer.py path/to/file.py --model qwen2.5-coder:3b
     cat file.py | python code_reviewer.py -
 """
 
@@ -27,6 +26,7 @@ import argparse
 import ast
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_ollama import ChatOllama
+from core.gemini_client import get_gemini_client
 from pydantic import BaseModel, Field
 
 try:
@@ -48,8 +48,7 @@ logger = logging.getLogger("codeguard.code_reviewer")
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-DEFAULT_MODEL = "qwen2.5-coder:3b"
-DEFAULT_BASE_URL = "http://localhost:11434"
+DEFAULT_MODEL = "gemini-3.8-flash"
 MAX_CODE_CHARS = 20_000          # keeps us inside the model's context window
 MIN_CONFIDENCE = 50.0             # findings below this are discarded
 LINE_TOLERANCE = 2               # how far from the reported line we look for evidence
@@ -122,7 +121,7 @@ class ReviewReport(BaseModel):
 
 
 class ReviewError(RuntimeError):
-    """Raised when the review cannot be completed (e.g. Ollama not running)."""
+    """Raised when the Gemini review cannot be completed."""
 
 
 # --------------------------------------------------------------------------- #
@@ -275,13 +274,18 @@ USER_PROMPT = """Review the file `{filename}`.
 class CodeReviewer:
     """Bug & security review agent: static analysis + LLM + grounding validation."""
 
-    def __init__(self, model: str = DEFAULT_MODEL, base_url: str = DEFAULT_BASE_URL) -> None:
-        self.model = model
-        llm = ChatOllama(model=model, base_url=base_url, temperature=0, num_ctx=8192)
+    def __init__(
+        self,
+        model: Optional[str] = None,
+    ) -> None:
+        llm = get_gemini_client(model)
+        self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+
         prompt = ChatPromptTemplate.from_messages(
             [("system", SYSTEM_PROMPT), ("human", USER_PROMPT)]
         )
-        # Forces the model to emit JSON matching the LLMReview schema.
+
+        # Forces Gemini to emit output matching the LLMReview schema.
         self._chain = prompt | llm.with_structured_output(LLMReview)
 
     # ---- public API ------------------------------------------------------- #
@@ -337,9 +341,9 @@ class CodeReviewer:
                 last_error = exc
                 logger.warning("LLM attempt %d/%d failed: %s", attempt, MAX_RETRIES, exc)
         raise ReviewError(
-            f"LLM review failed after {MAX_RETRIES} attempts: {last_error}. "
-            f"Is Ollama running and is '{self.model}' pulled? (ollama pull {self.model})"
-        )
+                f"Gemini review failed after {MAX_RETRIES} attempts: {last_error}. "
+                "Check your GEMINI_API_KEY, model access, and API quota."
+)
 
     # ---- grounding validation -------------------------------------------- #
     @staticmethod
@@ -446,8 +450,7 @@ def _print_report(report: ReviewReport) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="CodeGuard AI - Bug & Security Review Agent")
     parser.add_argument("path", help="Python file to review, or '-' to read from stdin")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model (default: {DEFAULT_MODEL})")
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Ollama server URL")
+    parser.add_argument("--model", default=None, help=f"Gemini model (default: {DEFAULT_MODEL})")
     parser.add_argument("--json", action="store_true", help="Print the report as JSON")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show debug logs")
     args = parser.parse_args()
@@ -465,7 +468,7 @@ def main() -> int:
         code, filename = path.read_text(encoding="utf-8"), path.name
 
     try:
-        report = CodeReviewer(model=args.model, base_url=args.base_url).review(code, filename)
+        report = CodeReviewer(model=args.model).review(code, filename)
     except (ValueError, ReviewError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

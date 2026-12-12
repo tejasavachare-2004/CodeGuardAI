@@ -217,8 +217,7 @@ def _findings_from_report(
 # ---------------------------------------------------------------------------
 def build_review_graph(
     repo_root: str = ".",
-    model: str = "qwen2.5-coder:3b",
-    base_url: str = "http://localhost:11434",
+    model: Optional[str] = None,
     use_llm: bool = False,
 ):
     """Create the agents, wire up the StateGraph and return the compiled graph."""
@@ -226,11 +225,11 @@ def build_review_graph(
 
     # Agents are created once and reused by the nodes below.
     # Code Reviewer has no use_llm switch: it always uses its LLM.
-    code_reviewer = CodeReviewer(model=model, base_url=base_url)
-    security_agent = SecurityAgent(model=model, base_url=base_url, use_llm=use_llm)
+    code_reviewer = CodeReviewer(model=model)
+    security_agent = SecurityAgent(model=model, use_llm=use_llm)
     style_agent = StyleAgent()
     architecture_agent = ArchitectureAgent(
-        repo_root=repo_root, model=model, base_url=base_url, use_llm=use_llm
+        repo_root=repo_root, model=model, use_llm=use_llm
     )
 
     # ----- Step B: one node per agent. Each returns ONLY the fields it changes. -----
@@ -389,8 +388,7 @@ def build_review_graph(
 def run_review(
     repo_root: str,
     file_path: str,
-    model: str = "qwen2.5-coder:3b",
-    base_url: str = "http://localhost:11434",
+    model: Optional[str] = None,
     use_llm: bool = False,
     changed_lines: Optional[Iterable[int]] = None,
     source_code: Optional[str] = None,
@@ -429,16 +427,13 @@ def run_review(
         "errors": {},
     }
 
-    graph = build_review_graph(
-        repo_root=str(root), model=model, base_url=base_url, use_llm=use_llm
-    )
+    graph = build_review_graph(repo_root=str(root), model=model, use_llm=use_llm)
     return graph.invoke(initial_state)
 
 
 def run_repository_review(
     repo_root: str,
-    model: str = "qwen2.5-coder:3b",
-    base_url: str = "http://localhost:11434",
+    model: Optional[str] = None,
     use_llm: bool = False,
 ) -> dict:
     """Review every Python file in a repository."""
@@ -492,7 +487,6 @@ def run_repository_review(
                 repo_root=str(root),
                 file_path=str(file_path),
                 model=model,
-                base_url=base_url,
                 use_llm=use_llm,
             )
 
@@ -565,8 +559,6 @@ if __name__ == "__main__":
     result = run_review(
         repo_root=".",
         file_path="agents/style_agent.py",
-        model="qwen2.5-coder:3b",
-        base_url="http://localhost:11434",
         use_llm=False,
     )
 

@@ -19,7 +19,7 @@ what the REST of the project looks like. So this agent works in 3 steps:
           - a god class / a huge module
           - the same function copy-pasted into another file
 
-  STEP 3  Ask the LLM (Qwen via Ollama) about the things rules cannot judge,
+  STEP 3  Ask Gemini about the things rules cannot judge,
           giving it the map as context (this is the "context-aware" part of your spec).
           Every LLM finding must quote real code, otherwise it is thrown away (anti-hallucination).
 
@@ -47,6 +47,7 @@ import json
 import logging
 import re
 import sys
+import os
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -55,8 +56,8 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field, field_validator
+from core.gemini_client import get_gemini_client
 
 try:
     from .source_context import build_numbered_source_context
@@ -66,7 +67,6 @@ except ImportError:
 # Shared building blocks from the first agent, so all agents behave consistently.
 try:
     from .code_reviewer import (
-        DEFAULT_BASE_URL,
         DEFAULT_MODEL,
         LINE_TOLERANCE,
         MAX_RETRIES,
@@ -78,7 +78,6 @@ try:
     )
 except ImportError:
     from code_reviewer import (
-        DEFAULT_BASE_URL,
         DEFAULT_MODEL,
         LINE_TOLERANCE,
         MAX_RETRIES,
@@ -860,16 +859,16 @@ class ArchitectureAgent:
     """Architecture review agent: repository map + rules + LLM + grounding validation."""
 
 
-    def __init__(self, repo_root: str, model: str = DEFAULT_MODEL, base_url: str = DEFAULT_BASE_URL,
+    def __init__(self, repo_root: str, model: Optional[str] = None,
                  use_llm: bool = True, min_confidence: float = 0.5) -> None:
         self.repo_root = Path(repo_root).resolve()
         if not self.repo_root.is_dir():
             raise ValueError(f"Repository folder not found: {repo_root}")
-        self.model = model if use_llm else None
+        self.model = (model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)) if use_llm else None
         self.min_confidence = min_confidence
         self._chain = None
         if use_llm:
-            llm = ChatOllama(model=model, base_url=base_url, temperature=0, num_ctx=8192)
+            llm = get_gemini_client(model)
             prompt = ChatPromptTemplate.from_messages([("system", SYSTEM_PROMPT), ("human", USER_PROMPT)])
             # with_structured_output forces the model to answer in our ArchLLMReview JSON shape.
             self._chain = prompt | llm.with_structured_output(ArchLLMReview)
@@ -964,8 +963,7 @@ class ArchitectureAgent:
                 logger.warning("LLM attempt %d/%d failed: %s", attempt, MAX_RETRIES, exc)
         raise ReviewError(
             f"LLM architecture review failed after {MAX_RETRIES} attempts: {last_error}. "
-            f"Is Ollama running and is '{self.model}' pulled? (ollama pull {self.model}) "
-            f"Tip: use --static-only to run without the LLM."
+            "Check your GEMINI_API_KEY, Gemini model access, and API quota."
         )
 
     # ---- anti-hallucination ---------------------------------------------------- #
@@ -1094,8 +1092,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="CodeGuard AI - Architecture Review Agent")
     parser.add_argument("repo", help="Path of the repository folder")
     parser.add_argument("file", help="File to review (relative to the repo folder, or absolute)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model (default {DEFAULT_MODEL})")
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Ollama server URL")
+    parser.add_argument("--model", default=None, help=f"Gemini model (default {DEFAULT_MODEL})")
     parser.add_argument("--static-only", action="store_true", help="Skip the LLM; run the rules only")
     parser.add_argument("--changed-lines", help="Only report these lines, e.g. '10-30,45'")
     parser.add_argument("--show-context", action="store_true",
@@ -1113,7 +1110,7 @@ def main() -> int:
         candidate = Path(args.file)
         file_path = str(candidate.resolve()) if candidate.exists() else args.file
 
-        agent = ArchitectureAgent(args.repo, model=args.model, base_url=args.base_url,
+        agent = ArchitectureAgent(args.repo, model=args.model,
                                   use_llm=not (args.static_only or args.show_context))
         if args.show_context:
             print(agent.describe_context(file_path))

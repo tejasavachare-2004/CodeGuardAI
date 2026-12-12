@@ -440,8 +440,7 @@ class PRReviewService:
         owner: str,
         repo: str,
         pr_number: int,
-        model: str = "qwen2.5-coder:3b",
-        base_url: str = "http://localhost:11434",
+        model: str | None = None,
         use_llm: bool = False,
         expected_head_sha: str | None = None,
     ) -> dict:
@@ -500,7 +499,6 @@ class PRReviewService:
                         repo_root=str(snapshot_root),
                         file_path=filename,
                         model=model,
-                        base_url=base_url,
                         use_llm=use_llm,
                         changed_lines=file["changed_lines"],
                         source_code=source_code,

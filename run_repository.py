@@ -12,8 +12,6 @@ if __name__ == "__main__":
 
     result = run_repository_review(
         repo_root=".",
-        model="qwen2.5-coder:3b",
-        base_url="http://localhost:11434",
         use_llm=False,
     )
 

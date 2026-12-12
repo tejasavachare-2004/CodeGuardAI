@@ -51,12 +51,12 @@ The orchestrator normalizes findings, removes duplicates, ranks issues, tracks a
 
 ### AI-Powered Analysis
 
-- Uses Qwen2.5-Coder through Ollama.
-- Supports local LLM execution.
+- Uses Google Gemini exclusively through the shared Gemini client.
+- Supports Gemini structured outputs.
 - Uses structured outputs with Pydantic.
 - Validates LLM findings against actual source-code evidence.
 - Includes deterministic AST-based checks.
-- Supports configurable model names and Ollama server URLs.
+- Supports Gemini model names configured through `GEMINI_MODEL`.
 
 The Code Reviewer always uses its LLM. The Security and Architecture agents support disabling their LLM analysis through the `use_llm` option.
 
@@ -145,7 +145,7 @@ Currently, PR review is limited to Python files.
 | Category | Technologies |
 |---|---|
 | Language | Python 3.11 |
-| AI / LLM | Qwen2.5-Coder, Ollama, LangChain |
+| AI / LLM | Google Gemini, LangChain |
 | Agent Orchestration | LangGraph |
 | Static Analysis | Python AST |
 | Data Validation | Pydantic |
@@ -242,31 +242,18 @@ Activate it on Windows:
 pip install -r requirements.txt
 ```
 
-### 4. Install and configure Ollama
+### 4. Configure Gemini
 
-Install Ollama from:
-
-https://ollama.com/
-
-Pull the default model:
-
-```bash
-ollama pull qwen2.5-coder:3b
-```
-
-Verify the model:
-
-```bash
-ollama list
-```
-
-Ensure the Ollama service is running at:
+Copy `.env.example` to `.env` and set:
 
 ```text
-http://localhost:11434
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-3.8-flash
+GITHUB_TOKEN=your_github_personal_access_token
+GITHUB_WEBHOOK_SECRET=replace_with_a_secure_random_secret
 ```
 
-The Code Reviewer always calls Ollama, including when `use_llm=False` is passed to the review pipeline. Keep Ollama running and make sure the selected model is available before starting a review.
+The `.env` file is ignored by Git. The Code Reviewer always uses Gemini, including when `use_llm=False` is passed to the review pipeline. The Security and Architecture agents can run in static-only mode.
 
 ---
 
@@ -299,13 +286,12 @@ from orchestrator.graph import run_review
 result = run_review(
     repo_root=".",
     file_path="example.py",
-    model="qwen2.5-coder:3b",
-    base_url="http://localhost:11434",
+    model="gemini-3.8-flash",
     use_llm=False,
 )
 ```
 
-`use_llm=False` disables LLM analysis in the Security and Architecture agents. The Code Reviewer still uses Ollama.
+`use_llm=False` disables LLM analysis in the Security and Architecture agents. The Code Reviewer still uses Gemini.
 
 ### 3. Start the FastAPI Webhook Server
 
@@ -426,7 +412,7 @@ Run the GitHub integration tests:
 python -m pytest tests/test_github_client.py tests/test_pr_review_service.py tests/test_webhook.py tests/test_pr_end_to_end.py -v
 ```
 
-These automated tests mock GitHub API calls and do not require a live GitHub repository or Ollama server.
+These automated tests mock GitHub and Gemini API calls and do not require live external services.
 
 The tests cover:
 
@@ -441,7 +427,7 @@ The tests cover:
 - PR review comment publishing.
 - End-to-end webhook-to-review integration.
 
-For a live integration smoke test, configure the token, webhook secret, public HTTPS URL, and Ollama service first. Open or synchronize a test PR that changes a Python file, then check **Settings > Webhooks > Recent Deliveries** for a successful delivery and confirm that the resulting GitHub review contains inline comments only on changed lines, with other findings in the review body. This smoke test contacts GitHub and Ollama; it is separate from the mocked automated tests.
+For a live integration smoke test, configure the Gemini key, GitHub token, webhook secret, and public HTTPS URL first. Open or synchronize a test PR that changes a Python file, then check **Settings > Webhooks > Recent Deliveries** for a successful delivery and confirm that the resulting GitHub review contains inline comments only on changed lines, with other findings in the review body. This smoke test contacts GitHub and Gemini; it is separate from the mocked automated tests.
 
 ---
 
@@ -450,11 +436,11 @@ For a live integration smoke test, configure the token, webhook secret, public H
 Before enabling the webhook for a repository:
 
 - Use Python 3.11 and install the dependencies from `requirements.txt`.
-- Keep Ollama running with `qwen2.5-coder:3b` available at `http://localhost:11434` on the application host. Direct Python review calls accept a custom Ollama URL; the webhook uses the default URL. The Code Reviewer always uses Ollama; `use_llm=False` only disables LLM analysis in the Security and Architecture agents.
-- Configure `GITHUB_TOKEN` and `GITHUB_WEBHOOK_SECRET` in the process environment or hosting secret manager.
+- Keep `GEMINI_API_KEY` and, optionally, `GEMINI_MODEL` available to the application. The Code Reviewer always uses Gemini; `use_llm=False` only disables LLM analysis in the Security and Architecture agents.
+- Configure `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, and the Gemini variables in the process environment or hosting secret manager.
 - Expose `/webhooks/github` through a publicly reachable HTTPS endpoint and verify TLS, DNS, firewall, and GitHub delivery settings.
 - Start with a single application process if relying on the built-in in-memory webhook deduplication.
-- Monitor the application and Ollama resources; reviews run synchronously inside FastAPI's in-process background task after the webhook response.
+- Monitor the application and Gemini API quota; reviews run synchronously inside FastAPI's in-process background task after the webhook response.
 
 This repository does not include production process supervision, a durable job queue, persistent review state, or deployment infrastructure. Plan for those separately if review delivery must survive restarts or scale across multiple application workers.
 
@@ -478,10 +464,10 @@ This repository does not include production process supervision, a durable job q
 - FastAPI `BackgroundTasks` runs in-process; it is not a durable queue and work can be lost if the process stops.
 - Webhook deduplication is stored in memory. It does not persist across restarts and is not shared across multiple worker processes or instances.
 - GitHub requires a publicly reachable HTTPS endpoint for webhook delivery.
-- The Code Reviewer always uses Ollama; passing `use_llm=False` does not disable every LLM.
+- The Code Reviewer always uses Gemini; passing `use_llm=False` does not disable every LLM.
 - Inline comments are published only on changed lines from the PR diff. Findings that cannot be attached to a changed line are included in the general PR review body.
 - A durable background job queue and persistent deduplication store are not yet implemented.
-- Local LLM execution requires Ollama and the configured model to be available.
+- LLM execution requires a valid Gemini API key and access to the configured Gemini model.
 - Production deployment requires additional operational configuration, monitoring, and resource management.
 
 ---
